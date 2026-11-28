@@ -1,0 +1,10 @@
+# Credenciales WiFi del ESP32
+esp32/carrito/secrets.h
+
+# Python / uv
+laptop/.venv/
+__pycache__/
+*.pyc
+
+# Modelo descargado automáticamente
+laptop/modelos/

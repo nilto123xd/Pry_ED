@@ -1,0 +1,28 @@
+# Configuración del programa de la laptop.
+# Todo lo de aquí se puede cambiar sin tocar el código.
+
+[carrito]
+# "auto" = busca el ESP32 en la red (mDNS carrito.local y luego broadcast).
+# Si falla, pon la IP que imprime el ESP32 en el Monitor Serie, ej. "192.168.43.120"
+ip = "auto"
+puerto = 4210
+envios_por_segundo = 20
+
+[camara]
+# Webcam de la laptop (0 = la integrada; prueba 1 si tienes una USB)
+indice = 0
+ancho = 640
+alto = 480
+
+[video]
+# URL del video del celular (app IP Webcam). Vacío = sin video.
+# Ejemplo: "http://192.168.43.1:8080/video"
+url = "http://10.212.44.192:8080/video"
+
+[gestos]
+# Distancias como fracción de la MITAD de la altura de la imagen.
+zona_muerta = 0.15   # dentro de este círculo el carrito se queda quieto
+radio_max = 0.65     # a esta distancia (o más) va a velocidad máxima
+vel_min = 130        # PWM mínimo que realmente mueve los motores (0..255)
+vel_max = 255
+suavizado = 0.5      # 0 = sin suavizado, 0.9 = muy suave (más lento en reaccionar)

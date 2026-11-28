@@ -1,0 +1,167 @@
+/*
+ * CARRITO POR GESTOS — firmware del ESP32
+ * ----------------------------------------
+ * Recibe comandos por WiFi (UDP, puerto 4210) desde la laptop y mueve
+ * los motores con un puente H L298N. Si no llegan comandos durante
+ * TIMEOUT_MS, frena (failsafe).
+ *
+ * Protocolo (texto, un comando por paquete):
+ *   "HOLA"          -> responde "CARRITO <ip>"   (descubrimiento)
+ *   "<DIR> <vel>"   -> DIR en {X,N,S,E,W,NE,NW,SE,SW}, vel 0..255
+ *                      ej: "N 200", "SW 150", "X 0"
+ *   "P <angulo>"    -> servo 1 (0..180)   [opcional]
+ *   "Q <angulo>"    -> servo 2 (0..180)   [opcional]
+ *
+ * Requiere: placa "ESP32 Dev Module", core de Espressif 3.x.
+ * Antes de compilar: copiar secrets.example.h -> secrets.h
+ */
+
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <ESPmDNS.h>
+#include "secrets.h"
+
+// ---------------- Pines ----------------
+const int PIN_ENA = 25;  // PWM lado izquierdo
+const int PIN_IN1 = 26;
+const int PIN_IN2 = 27;
+const int PIN_ENB = 32;  // PWM lado derecho
+const int PIN_IN3 = 33;
+const int PIN_IN4 = 13;
+const int PIN_SERVO1 = 18;
+const int PIN_SERVO2 = 19;
+const int PIN_LED = 2;   // LED azul integrado en la mayoría de DevKits
+
+const bool INVERTIR_IZQ = false;
+const bool INVERTIR_DER = false;
+
+// ---------------- Parámetros ----------------
+const uint16_t PUERTO_UDP = 4210;
+const uint32_t TIMEOUT_MS = 500;   // failsafe
+const float FACTOR_CURVA = 0.4f;   // rueda interior en diagonales
+const int MOTOR_PWM_FREQ = 1000;
+const int MOTOR_PWM_BITS = 8;      // 0..255
+const int SERVO_PWM_FREQ = 50;     // 20 ms
+const int SERVO_PWM_BITS = 16;     // 0..65535
+
+WiFiUDP udp;
+char buf[64];
+uint32_t ultimoComando = 0;
+bool enMovimiento = false;
+
+// ---------------- Motores ----------------
+void motorLado(int pinEN, int pinA, int pinB, int vel, bool invertir) {
+  if (invertir) vel = -vel;
+  vel = constrain(vel, -255, 255);
+  digitalWrite(pinA, vel > 0 ? HIGH : LOW);
+  digitalWrite(pinB, vel < 0 ? HIGH : LOW);
+  ledcWrite(pinEN, abs(vel));
+}
+
+void mover(int izq, int der) {
+  motorLado(PIN_ENA, PIN_IN1, PIN_IN2, izq, INVERTIR_IZQ);
+  motorLado(PIN_ENB, PIN_IN3, PIN_IN4, der, INVERTIR_DER);
+  enMovimiento = (izq != 0 || der != 0);
+}
+
+void aplicarDireccion(const char* dir, int v) {
+  int c = (int)(v * FACTOR_CURVA);
+  if      (!strcmp(dir, "N"))  mover( v,  v);
+  else if (!strcmp(dir, "S"))  mover(-v, -v);
+  else if (!strcmp(dir, "E"))  mover( v, -v);
+  else if (!strcmp(dir, "W"))  mover(-v,  v);
+  else if (!strcmp(dir, "NE")) mover( v,  c);
+  else if (!strcmp(dir, "NW")) mover( c,  v);
+  else if (!strcmp(dir, "SE")) mover(-v, -c);
+  else if (!strcmp(dir, "SW")) mover(-c, -v);
+  else                         mover( 0,  0);  // "X" o desconocido
+}
+
+// ---------------- Servos (PWM 50 Hz) ----------------
+void servoAngulo(int pin, int angulo) {
+  angulo = constrain(angulo, 0, 180);
+  uint32_t us = map(angulo, 0, 180, 500, 2500);       // ancho de pulso
+  uint32_t duty = (us * 65535UL) / 20000UL;            // 20 ms de periodo
+  ledcWrite(pin, duty);
+}
+
+// ---------------- WiFi ----------------
+void conectarWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  // menos latencia
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.printf("Conectando a %s", WIFI_SSID);
+  while (WiFi.status() != WL_CONNECTED) {
+    digitalWrite(PIN_LED, !digitalRead(PIN_LED));
+    delay(250);
+    Serial.print(".");
+  }
+  digitalWrite(PIN_LED, HIGH);
+  Serial.printf("\nConectado. IP: %s\n", WiFi.localIP().toString().c_str());
+  if (MDNS.begin("carrito")) Serial.println("mDNS: carrito.local");
+}
+
+void procesarPaquete(int len) {
+  int n = udp.read(buf, sizeof(buf) - 1);
+  if (n <= 0) return;
+  buf[n] = '\0';
+
+  // Quitar saltos de línea finales
+  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+
+  if (!strcmp(buf, "HOLA")) {
+    udp.beginPacket(udp.remoteIP(), udp.remotePort());
+    udp.printf("CARRITO %s", WiFi.localIP().toString().c_str());
+    udp.endPacket();
+    return;
+  }
+
+  char cmd[4] = {0};
+  int valor = 0;
+  if (sscanf(buf, "%3s %d", cmd, &valor) < 1) return;
+
+  if (!strcmp(cmd, "P")) { servoAngulo(PIN_SERVO1, valor); return; }
+  if (!strcmp(cmd, "Q")) { servoAngulo(PIN_SERVO2, valor); return; }
+
+  aplicarDireccion(cmd, constrain(valor, 0, 255));
+  ultimoComando = millis();
+}
+
+// ---------------- Setup / loop ----------------
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_LED, OUTPUT);
+  pinMode(PIN_IN1, OUTPUT);
+  pinMode(PIN_IN2, OUTPUT);
+  pinMode(PIN_IN3, OUTPUT);
+  pinMode(PIN_IN4, OUTPUT);
+  ledcAttach(PIN_ENA, MOTOR_PWM_FREQ, MOTOR_PWM_BITS);
+  ledcAttach(PIN_ENB, MOTOR_PWM_FREQ, MOTOR_PWM_BITS);
+  ledcAttach(PIN_SERVO1, SERVO_PWM_FREQ, SERVO_PWM_BITS);
+  ledcAttach(PIN_SERVO2, SERVO_PWM_FREQ, SERVO_PWM_BITS);
+  mover(0, 0);
+  servoAngulo(PIN_SERVO1, 90);
+  servoAngulo(PIN_SERVO2, 90);
+
+  conectarWiFi();
+  udp.begin(PUERTO_UDP);
+  Serial.printf("Escuchando UDP en puerto %u\n", PUERTO_UDP);
+}
+
+void loop() {
+  int len = udp.parsePacket();
+  if (len > 0) procesarPaquete(len);
+
+  // Failsafe: sin comandos recientes -> frenar
+  if (enMovimiento && millis() - ultimoComando > TIMEOUT_MS) {
+    mover(0, 0);
+    Serial.println("Failsafe: sin comandos, frenando");
+  }
+
+  // Reconexión si se cae el WiFi
+  if (WiFi.status() != WL_CONNECTED) {
+    mover(0, 0);
+    Serial.println("WiFi perdido, reconectando...");
+    conectarWiFi();
+  }
+}
